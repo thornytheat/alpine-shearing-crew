@@ -31,7 +31,7 @@ The codebase is organized as seven physically isolated subpackages under `src/al
 - `valley_shard_sum`: Implements error-free compensated `(hi, lo)` pair arithmetic and canonical shard merging so single-item, micro-batch, full-batch, shuffled, multi-valley sharded, and padded reductions agree numerically and cancel cleanly upon retraction.
 - `crew_match_accum`: Accumulates 4-D crew-dispatch ranking gradients across micro-batches, applies global L2 norm capping once per epoch commit, schedules epoch-indexed season-wave learning-rate decay, and enforces dispatch-epoch/generation fencing.
 - `storm_window_fence`: Evaluates robust moisture baselines and stabilized extreme squall-risk scores to attenuate wet-fleece outliers, quarantine blizzard camps, and reject stale epochs.
-- `pasture_ckpt_repo`: Persists epoch snapshots, idempotent batch commits, and storm hold audits in SQLite WAL mode using explicit `BEGIN IMMEDIATE` optimistic concurrency, late-camp retraction, and version rollback that advances the fence generation.
+- `pasture_ckpt_repo`: Persists append-only, version-traceable epoch revisions, idempotent batch commits, resumable staged parts, and storm hold audits in SQLite WAL mode using explicit `BEGIN IMMEDIATE` optimistic concurrency, voided-batch replay rejection, confirmed isolation release, late-camp retraction, and version rollback that advances the fence generation.
 - `shearing_replay`: Verifies ranking and weight parity across six execution topologies, replays stale-epoch/idempotency/retraction/rollback faults, and measures linear memory scaling with `tracemalloc`.
 
 ## HTTP API
@@ -40,10 +40,12 @@ The built-in `ThreadingHTTPServer` exposes JSON endpoints:
 
 - `GET /healthz`: Liveness status, active epoch, and current fence generation.
 - `GET /routes`: Machine-readable list of registered routes.
-- `GET /api/v1/shearing/epochs`: Live head, epoch checkpoint history, and storm hold records.
+- `GET /api/v1/shearing/epochs`: Live head, epoch revision history, and storm hold records.
 - `POST /api/v1/shearing/commit`: Submit a fenced pasture-crew candidate batch with an idempotent `batch_key`.
+- `POST /api/v1/shearing/stage`: Persist one part of a resumable batch so a restart can continue it.
 - `POST /api/v1/shearing/rollback`: Roll back the checkpoint ledger to an earlier `target_epoch` and increment the fence generation.
 - `POST /api/v1/shearing/retract`: Retract a committed batch affected by a late-invalidated camp and advance the fence generation.
+- `POST /api/v1/shearing/holds/release`: Confirm a camp's storm isolation release before issuing new assignments.
 
 ## Phase-2 Roadmap
 

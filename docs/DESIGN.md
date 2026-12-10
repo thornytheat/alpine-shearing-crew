@@ -37,6 +37,15 @@ Top-level entry points (`pipeline.py`, `http_api.py`, `cli.py`) compose these su
 ### 3.5 SQLite WAL Checkpoint Ledger
 `PastureCheckpointRepo` configures WAL journal mode and executes mutations inside explicit `BEGIN IMMEDIATE` transactions. Commits check `(expected_epoch, expected_generation)` optimistically and enforce unique `batch_key` idempotency against `payload_digest`. Rollbacks and late-camp retractions restore prior epoch weights and increment `fence_generation`, isolating any stale downstream accumulator until it explicitly re-syncs to the ledger head.
 
+### 3.6 Append-Only Audit Lineage
+`pasture_epochs` is keyed by an auto-incrementing `revision_id`, so a published shift is never overwritten. Rollback/retraction void the superseded lineage (`status='rolled_back'`, `crew_commits.voided=1`, `storm_holds.voided=1`) and append a *new* active revision for the restored epoch. Already-published `(epoch_id, fence_generation)` versions and their storm alerts remain retrievable via `get_revision()` / `list_epoch_revisions()`, and hold rows keep `voided`/`released_at` markers rather than being deleted.
+
+### 3.7 Voided-Batch Replay Guard and Staging
+An idempotent replay is only valid while the original commit is still on the live lineage. `commit_epoch_batch` first re-checks `crew_commits.voided`/`retracted` and the revision `status` inside the same `BEGIN IMMEDIATE` transaction, raising `VoidedBatchReplayError` (a `409`) otherwise — so a restart or a concurrent worker cannot resurrect a voided batch as success. Rejected commits also `sync_to_checkpoint`, discarding any pending gradients so the next accepted batch is numerically identical to a clean run. `batch_parts` persists ordered slices of a resumable batch; a commit merges staged parts with the incoming records and deletes the staging rows atomically, so resume across restarts equals one full-batch commit.
+
+### 3.8 Confirmed Storm-Isolation Release
+Storm quarantine is a safety state, not just a per-batch score. `active_camp_holds()` returns camps whose latest non-voided hold is still `quarantined` with no `released_at`. The pipeline escalates those camps to quarantine for the current window even if telemetry looks clear (`reason='pending_isolation_release'`), so no crew receives an assignment that contradicts a standing alert, while the rest of the shift dispatches normally. `release_camp_hold()` records an operator confirmation that is sticky across restarts; a rollback that withdraws the quarantining batch also withdraws its isolation via cached-state reconciliation.
+
 ## 4. Phase-2 Extension Opportunities
 
 1. **Multi-crew transit routing graph**: Couple ranked camp priorities with travel-time matrix constraints between adjacent valleys.

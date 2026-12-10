@@ -14,6 +14,7 @@ from alpine_shearing_crew.flock_pasture_in.contracts import PastureCrewPair
 from alpine_shearing_crew.pasture_ckpt_repo.contracts import (
     ConcurrencyConflictError,
     IdempotencyConflictError,
+    VoidedBatchReplayError,
 )
 from alpine_shearing_crew.pipeline import AlpineShearingPipeline
 from alpine_shearing_crew.storm_window_fence.contracts import StaleEpochFenceError
@@ -21,10 +22,12 @@ from alpine_shearing_crew.storm_window_fence.contracts import StaleEpochFenceErr
 API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and live epoch probe"},
     {"method": "GET", "path": "/routes", "summary": "List available HTTP routes"},
-    {"method": "GET", "path": "/api/v1/shearing/epochs", "summary": "Inspect live epoch head and holds"},
+    {"method": "GET", "path": "/api/v1/shearing/epochs", "summary": "Inspect live head, versions, holds"},
     {"method": "POST", "path": "/api/v1/shearing/commit", "summary": "Commit a fenced candidate batch"},
+    {"method": "POST", "path": "/api/v1/shearing/stage", "summary": "Stage one part of a resumable batch"},
     {"method": "POST", "path": "/api/v1/shearing/rollback", "summary": "Roll back ledger and advance fence"},
     {"method": "POST", "path": "/api/v1/shearing/retract", "summary": "Retract late-invalidated camp commit"},
+    {"method": "POST", "path": "/api/v1/shearing/holds/release", "summary": "Confirm a camp isolation release"},
 )
 
 
@@ -51,7 +54,8 @@ class ShearingHTTPRouter:
             with self._lock:
                 return HTTPStatus.OK, self.pipeline.list_epochs_summary()
         if verb == "POST" and path in {
-            "/api/v1/shearing/commit", "/api/v1/shearing/rollback", "/api/v1/shearing/retract"
+            "/api/v1/shearing/commit", "/api/v1/shearing/stage", "/api/v1/shearing/rollback",
+            "/api/v1/shearing/retract", "/api/v1/shearing/holds/release",
         }:
             try:
                 payload = json.loads(body.decode("utf-8") or "{}")
@@ -77,8 +81,24 @@ class ShearingHTTPRouter:
                     int(payload.get("micro_batch_size", 3)),
                     None if exp_ep is None else int(exp_ep),
                     None if exp_gen is None else int(exp_gen),
+                    max(1, int(payload.get("total_parts", 1))),
                 )
                 return HTTPStatus.OK, result
+            if path == "/api/v1/shearing/stage":
+                batch_key = str(payload.get("batch_key", "")).strip()
+                raw_rows = payload.get("records")
+                if not batch_key or not isinstance(raw_rows, list) or not raw_rows:
+                    return HTTPStatus.BAD_REQUEST, {"error": "batch_key and non-empty records are required"}
+                if "part_index" not in payload or "total_parts" not in payload:
+                    return HTTPStatus.BAD_REQUEST, {"error": "part_index and total_parts are required"}
+                records = tuple(PastureCrewPair.from_dict(row) for row in raw_rows)
+                exp_ep, exp_gen = payload.get("expected_epoch"), payload.get("expected_generation")
+                return HTTPStatus.OK, self.pipeline.stage_dispatch_part(
+                    batch_key, int(payload["part_index"]), int(payload["total_parts"]), records,
+                    int(payload.get("cutoff_week", 30)), int(payload.get("micro_batch_size", 3)),
+                    None if exp_ep is None else int(exp_ep),
+                    None if exp_gen is None else int(exp_gen),
+                )
             if path == "/api/v1/shearing/rollback":
                 if "target_epoch" not in payload:
                     return HTTPStatus.BAD_REQUEST, {"error": "target_epoch is required"}
@@ -94,6 +114,17 @@ class ShearingHTTPRouter:
                     str(payload.get("valley_id", "unknown_valley")),
                     str(payload.get("reason", "http_retraction")),
                 )
+            if path == "/api/v1/shearing/holds/release":
+                camp_id = str(payload.get("camp_id", "")).strip()
+                if not camp_id:
+                    return HTTPStatus.BAD_REQUEST, {"error": "camp_id is required"}
+                valley = payload.get("valley_id")
+                return HTTPStatus.OK, self.pipeline.release_camp_isolation(
+                    camp_id, None if valley is None else str(valley),
+                    str(payload.get("reason", "operator_confirmed_release")),
+                )
+        except VoidedBatchReplayError as exc:
+            return HTTPStatus.CONFLICT, {"error": str(exc), "voided_batch": True}
         except (StaleEpochFenceError, EpochFenceViolationError, ConcurrencyConflictError, IdempotencyConflictError) as exc:
             return HTTPStatus.CONFLICT, {"error": str(exc)}
         except KeyError as exc:
