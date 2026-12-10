@@ -1,0 +1,8 @@
+services:
+  app:
+    build: .
+    ports:
+      - "18443:8080"
+    environment:
+      - PYTHONPATH=/app/src
+      - ALPINE_SHEARING_DB=/tmp/alpine_shearing.sqlite
